@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+set -euo pipefail
+set +x   # a trace would print the key
+ulimit -c 0
+trap '' TSTP   # Ctrl-Z would leave the terminal in no-echo mode
+cd "$(dirname "$0")"
+chmod +x tools/age tools/age-keygen tools/slip39 2>/dev/null || true   # a ZIP download loses the exec bit
+
+WORDS=33  # SLIP-0039, 2-of-4, 32-byte key
+
+die() { echo "vault: $*" >&2; exit 1; }
+
+verify_repo() {
+  { sha256sum -c SHA256SUMS >/dev/null 2>&1 || shasum -a 256 -c SHA256SUMS >/dev/null 2>&1; } \
+    || die "the repo fails its own checksums. If you changed files, commit or discard the changes; otherwise treat this copy as corrupted or incomplete"
+  local f
+  for f in vault public.key tools/slip39 tools/age tools/age-keygen; do
+    [ -f "$f" ] || continue
+    grep -q "  $f\$" SHA256SUMS || die "SHA256SUMS does not cover $f; this copy is incomplete"
+  done
+}
+verify_repo
+
+runnable() {
+  [ -x "$1" ] || return 1
+  "$1" --version >/dev/null 2>&1 </dev/null
+}
+
+slip39_ok() { # reject a binary that cannot tell a word from a non-word
+  [ -x "$1" ] || return 1
+  printf 'academic\n' | "$1" wordok >/dev/null 2>&1 || return 1
+  printf 'notaword\n' | "$1" wordok >/dev/null 2>&1 && return 1
+  return 0
+}
+
+pick_bin() {
+  local c
+  for c in "$@"; do
+    case "$c" in
+      */*) runnable "$c" && { printf '%s' "$c"; return 0; } ;;
+      *) command -v "$c" >/dev/null 2>&1 && { printf '%s' "$c"; return 0; } ;;
+    esac
+  done
+  return 1
+}
+
+SLIP39=""
+for c in ./tools/slip39 ./tools/src/slip39/slip39; do
+  slip39_ok "$c" && { SLIP39="$c"; break; }
+done
+[ -n "$SLIP39" ] || die "slip39 not found. tools/slip39 runs on x86-64 Linux; elsewhere build it from tools/src/slip39 (one command, see BUILD.md there); the built binary is found at tools/src/slip39/slip39. Do not replace tools/slip39: the checksums cover it"
+KEYGEN=$(pick_bin ./tools/age-keygen age-keygen) || die "age-keygen not found. tools/ runs on x86-64 Linux; elsewhere install age 1.4 or newer from https://age-encryption.org, or build it from tools/src/age (needs a Go toolchain)"
+[ -f public.key ] || die "public.key missing"
+keyfile_ok() { # age would encrypt to every line in the file
+  [ ! -L public.key ] || die "public.key is a symlink; a clone would get the link, not the key"
+  [ "$(wc -l < public.key)" = 1 ] && [ "$(wc -w < public.key)" = 1 ] \
+    || die "public.key must be exactly one key on one line ending in a newline"
+  case "$(cat public.key)" in age1*) ;; *) die "public.key is not an age public key" ;; esac
+  case "$(cat public.key)" in *[[:space:]]*) die "public.key has whitespace in the key line" ;; esac
+}
+keyfile_ok
+
+age_floor() { # die only when the version parses and is provably older than 1.4
+  local v maj min
+  v=$("$1" --version 2>/dev/null) || return 0
+  v=$(printf '%s' "$v" | grep -oE '[0-9]+(\.[0-9]+)+' | head -1) || v=""
+  [ -n "$v" ] || return 0   # unparsable: let age itself complain later
+  maj=${v%%.*}; min=${v#*.}; min=${min%%.*}
+  if [ "$maj" -eq 1 ] && [ "$min" -lt 4 ]; then
+    die "the installed age is v$v; these files need age 1.4 or newer (https://age-encryption.org)"
+  fi
+}
+resolve_age() {
+  AGE=$(pick_bin ./tools/age age) || die "age not found. tools/age runs on x86-64 Linux; elsewhere install age 1.4 or newer from https://age-encryption.org, or build it from tools/src/age (needs a Go toolchain)"
+  if [ "$AGE" != ./tools/age ]; then age_floor "$AGE"; fi
+}
+resolve_age
+if [ "$KEYGEN" != ./tools/age-keygen ]; then age_floor "$KEYGEN"; fi
+
+hash16() {
+  if command -v sha256sum >/dev/null 2>&1; then printf '%s' "$1" | sha256sum | cut -c1-16
+  else printf '%s' "$1" | shasum -a 256 | cut -c1-16
+  fi
+}
+
+tmpfs_ok() {
+  local d
+  for d in /dev/shm "/run/user/$(id -u)"; do
+    [ -d "$d" ] && [ -w "$d" ] && [ "$(stat -f -c %T "$d" 2>/dev/null)" = tmpfs ] && { printf '%s' "$d"; return 0; }
+  done
+  return 1
+}
+
+warn_swap() {
+  if [ -r /proc/swaps ] && awk 'NR>1 && $3+0>0 {f=1} END{exit f?0:1}' /proc/swaps 2>/dev/null; then
+    echo "vault: warning: swap is enabled; key material could reach the disk. swapoff -a if you can" >&2
+  elif [ "$(uname -s)" = Darwin ]; then
+    echo "vault: warning: macOS may page memory to disk and cannot turn swap off; use Linux if that matters" >&2
+  fi
+}
+
+tmpdir() { # tmpfs only: the plaintext entry must never reach a disk
+  local root
+  warn_swap
+  root=$(tmpfs_ok)
+  [ -n "$root" ] || die "no usable tmpfs; refusing to write plaintext to disk. Add the entry from a machine with tmpfs, or use age manually"
+  mktemp -d "$root/vault.XXXXXXXX"
+}
+
+key_fp() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum public.key | cut -d' ' -f1
+  else shasum -a 256 public.key | cut -d' ' -f1; fi
+}
+
+want_fp() { # die on mismatch before any secret input
+  case "$(key_fp)" in
+    "$1"*) [ ${#1} -ge 16 ] || die "the fingerprint argument must be the 16-character short form or the full 64-character hash" ;;
+    *) die "the vault's public key does not match the fingerprint on the paper. Treat this copy as tampered" ;;
+  esac
+}
+
+read_words() {
+  if [ -t 0 ]; then read_words_tty "$1"; else read_words_pipe "$1"; fi
+}
+
+read_words_pipe() {
+  local words=() w n=0 line eof
+  printf '%s share: ' "$1" >&2
+  while [ "$n" -lt "$WORDS" ]; do
+    eof=0; IFS= read -r line || eof=1   # a final line without newline still counts
+    for w in $line; do
+      words+=("$w"); n=$((n + 1))
+      [ "$n" -ge "$WORDS" ] && break
+    done
+    [ "$eof" -eq 1 ] && break
+  done
+  [ "$n" -eq "$WORDS" ] || die "the share came out as $n words, expected $WORDS. Check the print and retype"
+  printf '\n' >&2
+  printf '%s\n' "${words[*]}"
+}
+
+read_words_tty() {
+  local words=() w i=1
+  printf '%s share: type the %s words from the sheet, one word per prompt, then Enter.\n' "$1" "$WORDS" >&2
+  while [ "$i" -le "$WORDS" ]; do
+    printf '%s/%s> ' "$i" "$WORDS" >&2
+    IFS= read -rs w || die "input ended before the share was complete"
+    printf '\n' >&2
+    if [ -n "$w" ] && printf '%s' "$w" | "$SLIP39" wordok; then
+      words+=("$w"); i=$((i + 1))
+    else
+      printf '%s/%s: not a SLIP-39 word, retype it\n' "$i" "$WORDS" >&2
+    fi
+  done
+  printf '\n' >&2
+  printf '%s\n' "${words[*]}"
+}
+
+unlock() {
+  local s1 s2 derived c
+  warn_swap
+  printf 'Vault key fingerprint: %s\nCompare it with the paper; press Ctrl-C if it differs.\n' "$(key_fp | cut -c1-16)" >&2
+  if [ -t 0 ]; then
+    # echo stays off for both shares: bash's silent read can leak between keystrokes
+    saved_tty=$(stty -g) || die "cannot read the terminal settings"
+    trap 'stty "$saved_tty" 2>/dev/null' EXIT
+    trap 'stty "$saved_tty" 2>/dev/null; exit 130' INT TERM HUP
+    stty -echo susp undef || { stty "$saved_tty" 2>/dev/null; die "cannot prepare the terminal"; }   # Ctrl-Z would flush typed input
+  fi
+  s1=$(read_words First)
+  s2=$(read_words Second)
+  if [ -t 0 ]; then
+    while IFS= read -rsn1 -t 1 c; do :; done   # swallow over-typed keys; -t 1 works on bash 3.2
+    stty "$saved_tty" 2>/dev/null
+  fi
+  # the key lives only here and in the pipe to age
+  key=$(printf '%s\n%s\n' "$s1" "$s2" | "$SLIP39" combinekey) \
+    || die "the two shares did not combine. Check both sheets for typos; shares that do not belong together never combine"
+  derived=$("$KEYGEN" -y <(printf '%s\n' "$key") 2>/dev/null) \
+    || die "the shares rebuilt something that is not a valid age key. Check both sheets for typos"
+  [ "$derived" = "$(sed -n '1p' public.key)" ] \
+    || die "the rebuilt key does not match this vault's public key. These shares belong to a different, older key set"
+}
+
+cmd_add() {
+  local account="$1" replace=false name
+  [ -n "$account" ] || die "the account name must not be empty"
+  case "$account" in -*) die "account names must not start with '-'; usage: vault add <account> [--replace]" ;; esac
+  printf '%s' "$account" | grep -Eq '^[A-Za-z0-9._@+-]+( [A-Za-z0-9._@+-]+)*$' \
+    || die "account names may use letters, digits, space, . _ @ + - (no leading or trailing space)"
+  case "${2:-}" in ""|--replace) ;; *) die "usage: vault add <account> [--replace]" ;; esac
+  [ "${2:-}" = "--replace" ] && replace=true
+  name=$(hash16 "$account")
+  [ -n "$(git remote)" ] || die "no remotes configured; the entry would not reach the mirrors"
+  git pull --ff-only >/dev/null 2>&1 || die "git pull failed (offline or diverged). Pull manually and retry, so the entry is encrypted to the current key"
+  local branch r u def
+  branch=$(git branch --show-current)
+  [ -n "$branch" ] || die "detached HEAD; switch to the default branch before adding"
+  for r in $(git remote); do
+    for u in $(git remote get-url --push --all "$r"); do
+      def=$(git ls-remote --symref "$u" HEAD 2>/dev/null | awk '/^ref:/{print $2}')
+      [ "$def" = "refs/heads/$branch" ] \
+        || die "the current branch ($branch) is not the default on $u; switch to the default branch before adding"
+    done
+  done
+  # the pull may have replaced the key, tools and sums
+  keyfile_ok
+  verify_repo
+  resolve_age
+  if [ -e "$name.age" ] && ! $replace; then
+    die "an entry for this account already exists. Use --replace to overwrite it"
+  fi
+  git diff --quiet HEAD || die "the repo has uncommitted changes to tracked files. Commit or discard them first, so SHA256SUMS describes exactly what is pushed"
+  git ls-files --error-unmatch public.key >/dev/null 2>&1 \
+    || die "public.key is not committed. Add and commit it first, or every clone will lack the key"
+  echo "vault: encrypting to public key fingerprint $(key_fp | cut -c1-16); check it against the paper" >&2
+  tmp=$(tmpdir)
+  trap 'rm -rf "$tmp"' EXIT
+  trap 'rm -rf "$tmp"; exit 130' INT TERM HUP
+  printf '# account: %s\n# updated: %s\n\n' "$account" "$(date +%F)" >"$tmp/entry.txt"
+  ed="${EDITOR:-vi -n -i NONE}"
+  # editor state, swap and temp files must stay in the tmpfs buffer
+  ( cd "$tmp" && HOME="$tmp" TMPDIR="$tmp" XDG_CONFIG_HOME="$tmp" XDG_CACHE_HOME="$tmp" XDG_DATA_HOME="$tmp" XDG_STATE_HOME="$tmp" $ed "$tmp/entry.txt" ) \
+    || die "the editor exited with an error; nothing was stored"
+  [ "$(sed -n '1p' "$tmp/entry.txt")" = "# account: $account" ] \
+    || die "the first line must stay '# account: <name>'; nothing was stored"
+  grep -q '[^[:space:]]' <(sed '1,2d' "$tmp/entry.txt") || die "the entry is empty. Nothing was stored"
+  "$AGE" -R public.key -o "$name.age.new" "$tmp/entry.txt"
+  mv "$name.age.new" "$name.age"
+  rm -rf "$tmp"
+  git add "$name.age"
+  local SH
+  if command -v sha256sum >/dev/null 2>&1; then SH=sha256sum; else SH="shasum -a 256"; fi
+  { git ls-files | grep -vx SHA256SUMS | sort | while IFS= read -r f; do $SH "$f"; done; } > SHA256SUMS.new
+  mv SHA256SUMS.new SHA256SUMS
+  git add SHA256SUMS
+  git commit -q -m "vault: add/update $name" -- "$name.age" SHA256SUMS
+  local ok="" fail="" r
+  for r in $(git remote); do
+    if git push -q "$r" 2>/dev/null; then ok="$ok $r"; else fail="$fail $r"; fi
+  done
+  if [ -n "$fail" ]; then
+    echo "vault: stored $account ($name.age), committed; push FAILED for:$fail. Push manually when online." >&2
+    exit 1
+  fi
+  echo "vault: stored $account ($name.age), committed, pushed to:$ok"
+}
+
+cmd_read() {
+  local account="$1" name
+  name=$(hash16 "$account")
+  [ -f "$name.age" ] || die "no entry for '$account'. './vault list' shows what is stored"
+  if [ -n "${2:-}" ]; then want_fp "$2"; fi
+  unlock
+  "$AGE" -d -i <(printf '%s\n' "$key") "$name.age"
+}
+
+cmd_list() {
+  compgen -G '*.age' >/dev/null || die "no entries"
+  if [ -n "${2:-}" ]; then want_fp "$2"; fi
+  unlock
+  local f bad=0 hdr
+  for f in *.age; do
+    if hdr=$("$AGE" -d -i <(printf '%s\n' "$key") "$f" 2>/dev/null); then
+      line=$(printf '%s\n' "$hdr" | sed -n '1p')
+      case "$line" in
+        "# account: "?*) printf '%s\n' "$line" | sed 's/^# account: //' ;;
+        *) echo "vault: $f has no account header. Treat it as suspect" >&2; bad=1 ;;
+      esac
+    else
+      echo "vault: $f does not open with this key. Treat it as suspect" >&2
+      bad=1
+    fi
+  done
+  [ "$bad" -eq 0 ] || die "one or more entries failed the key check"
+}
+
+case "${1:-}" in
+  add)  [ $# -ge 2 -a $# -le 3 ] || die "usage: vault add <account> [--replace]"; shift; cmd_add "$@" ;;
+  read) [ $# -ge 2 -a $# -le 3 ] || die "usage: vault read <account> [key fingerprint]"; shift; cmd_read "$@" ;;
+  list) [ $# -le 2 ] || die "usage: vault list [key fingerprint]"; cmd_list "$@" ;;
+  *) die "usage: vault {add <account> [--replace] | read <account> [key fingerprint] | list [key fingerprint]}" ;;
+esac

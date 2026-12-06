@@ -1,0 +1,3 @@
+# Byte-exact checkouts on every platform: the self-check (sha256sum -c)
+# and the script's shebang depend on unmodified bytes.
+* -text
